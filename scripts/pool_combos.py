@@ -24,7 +24,7 @@ import argparse
 import json
 import sqlite3
 import sys
-from collections import Counter
+from collections import Counter, defaultdict
 from itertools import combinations
 from math import sqrt
 from pathlib import Path
@@ -139,6 +139,8 @@ def main():
     ap.add_argument('--n', type=int, default=20, help='生成几组')
     ap.add_argument('--window', type=int, default=100, help='冷热统计窗口期数')
     ap.add_argument('--out', default='', help='输出到文件 (txt)')
+    ap.add_argument('--yesterday-weight', type=float, default=0.5,
+                    help='昨日开出号的加权 (0=只看冷热, 越大越优先昨日号)')
     args = ap.parse_args()
 
     lim = GAME_LIMIT[args.game]
@@ -202,77 +204,69 @@ def main():
     def bz(c):
         return sum(bs[x][1] for x in c)
 
-    # ---- 分层挑 20 组 ----
+    # ---- 挑选策略 (v3.4.1 修正) ----
+    # 教训: 按 z 排序轮转会让**后区组合被锁死在前几名** —— 后区只有 4/10 种
+    #   被覆盖, 整批联合中奖率从 25.00% 掉到 17.24% (等效独立注数 4.17→2.74)。
+    #   联合中奖率直接反映"中奖格局的多样性": 注之间的中奖事件重叠越少, 联合越高。
+    # 策略: **后区组合全覆盖优先** (每种后区尽量各占一席), 前区在其余空间里均衡分配。
     last_f, last_b = set(last[2]), set(last[3])
+    y_weight = args.yesterday_weight
     pool = []
     for fc in fcombs:
         for bc in bcombs:
-            pool.append((fc, bc, fz(fc), bz(bc)))
-    pool.sort(key=lambda x: -(x[2] + x[3]))
-    hot_first = sorted(pool, key=lambda x: -(x[2] + x[3]))
-    cold_first = sorted(pool, key=lambda x: (x[2] + x[3]))
-    hot_f = {frozenset(c[0]) for c in pool[:max(1, len(pool) // 6)]}
-    cold_f = {frozenset(c[0]) for c in pool[-max(1, len(pool) // 6):]}
-    hot_b = {frozenset(c[1]) for c in pool[:max(1, len(pool) // 6)]}
-    cold_b = {frozenset(c[1]) for c in pool[-max(1, len(pool) // 6):]}
-
-    buckets = {
-        'A 昨日号优先': [],
-        'B 偏热结构': [],
-        'C 偏冷结构': [],
-        'D 冷热交叉': [],
-    }
-    used = set()
-
-    def take(bucket, pred):
-        for item in bucket:
-            k = (item[0], item[1])
-            if k in used:
-                continue
-            if pred(item):
-                used.add(k)
-                bucket.append(item)
-                return True
-        return False
-
-    # A: 前区含昨日池内号 且 后区含昨日池内号
-    for item in hot_first:
-        if len(buckets['A 昨日号优先']) >= max(4, args.n // 5):
-            break
-        fc, bc = item[0], item[1]
-        if (set(fc) & last_f) and (set(bc) & last_b):
-            used.add((fc, bc))
-            buckets['A 昨日号优先'].append(item)
-
-    # B: 前区热 且 后区热
-    for item in hot_first:
-        if len(buckets['B 偏热结构']) >= max(4, args.n // 5):
-            break
-        if frozenset(item[0]) in hot_f and frozenset(item[1]) in hot_b:
-            used.add((item[0], item[1]))
-            buckets['B 偏热结构'].append(item)
-
-    # C: 前区冷 且 后区冷
-    for item in cold_first:
-        if len(buckets['C 偏冷结构']) >= max(4, args.n // 5):
-            break
-        if frozenset(item[0]) in cold_f and frozenset(item[1]) in cold_b:
-            used.add((item[0], item[1]))
-            buckets['C 偏冷结构'].append(item)
-
-    # D: 其余按 z 总分从高到低补齐
-    for item in hot_first:
-        if len(buckets['D 冷热交叉']) >= args.n:
-            break
-        if (item[0], item[1]) in used:
-            continue
-        used.add((item[0], item[1]))
-        buckets['D 冷热交叉'].append(item)
+            yf = len(set(fc) & last_f)
+            yb = len(set(bc) & last_b)
+            fzs, bzs = fz(fc), bz(bc)
+            pool.append((fc, bc, fzs, bzs, yf, yb,
+                         fzs + bzs + y_weight * (yf + yb)))
+    by_back = defaultdict(list)
+    for item in pool:
+        by_back[item[1]].append(item)
+    for k in by_back:
+        by_back[k].sort(key=lambda x: -x[6])
+    back_keys = sorted(by_back, key=lambda bc: -by_back[bc][0][6])
 
     chosen = []
-    for name, items in buckets.items():
-        chosen.extend((name, it) for it in items)
+    fc_used = Counter()
+    rounds = max(1, -(-args.n // len(back_keys)))     # 向上取整
+    for _r in range(rounds):
+        for bk in back_keys:
+            if len(chosen) >= args.n:
+                break
+            # 该后区组内: 选"前区占用最少"的 (均衡), 同占用时取分高的
+            cand = min(by_back[bk],
+                       key=lambda it: (fc_used[frozenset(it[0])], -it[6]))
+            chosen.append(cand)
+            fc_used[frozenset(cand[0])] += 1
     chosen = chosen[:args.n]
+    # 重复检查: 组合空间不够时会选到重复注 → 必须报警 (重复注 = 白买)
+    seen_tk = Counter((it[0], it[1]) for it in chosen)
+    dupes = [k for k, v in seen_tk.items() if v > 1]
+    if dupes:
+        print(f'\n  ⚠️ 组合空间不足: 只有 {len(fcombs) * len(bcombs)} 种可选, '
+              f'要选 {args.n} 组 → 出现 {len(dupes)} 种重复注')
+        print(f'     重复的注: ' + ' | '.join(
+            f'{" ".join(f"{x:02d}" for x in fc)} + '
+            f'{" ".join(f"{x:02d}" for x in bc)}' for fc, bc in dupes[:6]))
+        print(f'     ★ 重复注 = 同一注买两次, 白花的钱。要 {args.n} 组就'
+              f'必须扩号码池。')
+
+    # ---- 档位: 按 z 总分分 4 档 (不含昨日加权) ----
+    zs_all = sorted(it[2] + it[3] for it in chosen)
+    q1 = zs_all[len(zs_all) // 4]
+    q2 = zs_all[len(zs_all) // 2]
+    q3 = zs_all[3 * len(zs_all) // 4]
+
+    def band(z):
+        if z >= q2:
+            return 'A 偏热'
+        if z >= q1:
+            return 'B 中偏热'
+        if z >= q3:
+            return 'C 中偏冷'
+        return 'D 偏冷'
+
+    labeled = [(band(it[2] + it[3]), it) for it in chosen]
 
     # ---- 输出 ----
     fl = lim['front_label']
@@ -284,13 +278,13 @@ def main():
     print(f'  {"#":<4}{"档位":<14}{fl:<20}{bl:<8}{"z和":>7}{"昨日号":>14}')
     lines = []
     tickets = []
-    for i, (name, item) in enumerate(chosen, 1):
-        fc, bc, fzs, bzs = item
+    for i, (name, item) in enumerate(labeled, 1):
+        fc, bc, fzs, bzs, yf, yb, _sc = item
         yst = []
-        if set(fc) & last_f:
+        if yf:
             yst.append(fl + ','.join(
                 f'{x:02d}' for x in sorted(set(fc) & last_f)))
-        if set(bc) & last_b:
+        if yb:
             yst.append(bl + ','.join(
                 f'{x:02d}' for x in sorted(set(bc) & last_b)))
         ys = ' '.join(yst) if yst else '-'
@@ -301,6 +295,19 @@ def main():
         lines.append(f'{i:>2}. [{name}] {fs_s} + {bs_s}   '
                      f'z={zsum:+.2f}   昨日命中: {ys}')
         tickets.append((fc, bc))
+
+    # ---- 覆盖度统计 (证明轮转覆盖生效) ----
+    fc_cov = Counter(frozenset(t[0]) for t in tickets)
+    bc_cov = Counter(frozenset(t[1]) for t in tickets)
+    print(f'  ── 覆盖度 ──')
+    print(f'    {fl} {len(fc_cov)}/{len(fcombs)} 种组合已覆盖: ' +
+          ', '.join(f'{" ".join(f"{x:02d}" for x in sorted(k))}×{v}'
+                    for k, v in sorted(fc_cov.items(),
+                                       key=lambda kv: -kv[1])))
+    print(f'    {bl} {len(bc_cov)}/{len(bcombs)} 种组合已覆盖: ' +
+          ', '.join(f'{" ".join(f"{x:02d}" for x in sorted(k))}×{v}'
+                    for k, v in sorted(bc_cov.items(),
+                                       key=lambda kv: -kv[1])))
 
     # ---- 期望与联合概率 ----
     print()
